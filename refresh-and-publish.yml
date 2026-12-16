@@ -1,0 +1,113 @@
+name: Refresh Substack and publish website
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Once daily, 15:17 UTC (8:17 AM in Arizona).
+    - cron: '17 15 * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out website
+        uses: actions/checkout@v6
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Prepare static website and RSS article list
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import shutil
+          import re
+          import urllib.request
+          from pathlib import Path
+          from datetime import timezone
+          from email.utils import parsedate_to_datetime
+          from urllib.parse import urlsplit
+          from xml.etree import ElementTree as ET
+
+          destination = Path("_site")
+          destination.mkdir(exist_ok=True)
+          # Copy website assets only. Keep CNAME and privacy page.
+          file_types = {".html", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".txt", ".json"}
+          for p in Path(".").iterdir():
+              if p.is_file() and (p.suffix.lower() in file_types or p.name == "CNAME"):
+                  shutil.copy2(p, destination / p.name)
+          if not (destination / "index.html").is_file():
+              raise RuntimeError("Missing index.html")
+          feed_url = "https://aitransformationcompass.substack.com/feed"
+          publication_host = "aitransformationcompass.substack.com"
+          articles = []
+          try:
+              request = urllib.request.Request(feed_url, headers={
+                  "User-Agent": "CodeBookAI/1.0 (public RSS reader)",
+                  "Accept": "application/rss+xml, application/xml, text/xml"
+              })
+              with urllib.request.urlopen(request, timeout=25) as response:
+                  if urlsplit(response.geturl()).scheme != "https" or urlsplit(response.geturl()).hostname != publication_host:
+                      raise ValueError("Unexpected RSS redirect")
+                  data = response.read(8_000_001)
+                  if len(data) > 8_000_000:
+                      raise ValueError("RSS exceeded size limit")
+              # RSS is untrusted content. Use only titles, dates, and
+              # links to the exact publication host; never republish raw HTML.
+              if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+                  raise ValueError("RSS includes declarations not supported here")
+              root = ET.fromstring(data)
+              channel = root.find("channel")
+              if channel is None:
+                  raise ValueError("RSS channel missing")
+              seen = set()
+              for item in channel.findall("item"):
+                  title = re.sub(r"\s+", " ", item.findtext("title", "")).strip()
+                  url = item.findtext("link", "").strip()
+                  parsed = urlsplit(url)
+                  if not title or parsed.scheme != "https" or parsed.hostname != publication_host or not parsed.path.startswith("/p/") or parsed.username or parsed.password or url in seen:
+                      continue
+                  seen.add(url)
+                  date = ""
+                  raw_date = item.findtext("pubDate", "")
+                  if raw_date:
+                      try:
+                          date = parsedate_to_datetime(raw_date).astimezone(timezone.utc).date().isoformat()
+                      except (ValueError, TypeError, OverflowError):
+                          pass
+                  articles.append({"title": title[:240], "url": url, "date": date})
+                  if len(articles) == 6:
+                      break
+          except Exception as error:
+              print(f"::warning::Substack RSS unavailable ({type(error).__name__}).")
+              # On a scheduled refresh, retain the previous live site if a
+              # temporary feed problem occurs. Normal site edits still deploy.
+              if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+                  raise SystemExit(1)
+          (destination / "latest-posts.json").write_text(
+              json.dumps({"articles": articles}, ensure_ascii=False),
+              encoding="utf-8",
+          )
+          print(f"Prepared website; {len(articles)} public article links.")
+          PY
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
