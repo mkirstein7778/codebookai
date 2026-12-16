@@ -93,7 +93,7 @@ jobs:
                   if len(articles) == 6:
                       break
           except Exception as error:
-              print(f"::warning::Substack RSS unavailable ({type(error).__name__}).")
+              print(f"::warning::Substack RSS unavailable: {error}")
               # On a scheduled refresh, retain the previous live site if a
               # temporary feed problem occurs. Normal site edits still deploy.
               if os.getenv("GITHUB_EVENT_NAME") == "schedule":
